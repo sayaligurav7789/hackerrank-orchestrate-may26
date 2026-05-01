@@ -21,6 +21,76 @@ ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT / "data"
 DEFAULT_INPUT = ROOT / "support_tickets" / "support_tickets.csv"
 DEFAULT_OUTPUT = ROOT / "support_tickets" / "output.csv"
+LOW_CONFIDENCE_THRESHOLD = 0.4
+
+DOMAIN_KEYWORDS = {
+    "hackerrank": {
+        "hackerrank",
+        "coding",
+        "challenge",
+        "challenges",
+        "test",
+        "assessment",
+        "candidate",
+        "interview",
+        "submissions",
+        "certificate",
+        "resume",
+        "hiring",
+        "recruiter",
+    },
+    "claude": {
+        "claude",
+        "anthropic",
+        "ai",
+        "api",
+        "prompt",
+        "model",
+        "bedrock",
+        "workspace",
+        "lti",
+        "crawler",
+        "crawling",
+    },
+    "visa": {
+        "visa",
+        "card",
+        "payment",
+        "charge",
+        "transaction",
+        "merchant",
+        "cash",
+        "bank",
+        "issuer",
+        "travel",
+    },
+}
+
+SENSITIVE_KEYWORDS = {
+    "fraud",
+    "fraudulent",
+    "unauthorized",
+    "unauthorised",
+    "charge",
+    "dispute",
+    "refund",
+    "billing",
+}
+
+SUPPORT_INTENT_KEYWORDS = {
+    "account",
+    "access",
+    "admin",
+    "billing",
+    "login",
+    "owner",
+    "password",
+    "seat",
+    "subscription",
+    "support",
+    "user",
+    "workspace",
+}
 
 STOPWORDS = {
     "a",
@@ -98,7 +168,20 @@ def normalize(text: str) -> str:
 
 def tokens(text: str) -> list[str]:
     raw = re.findall(r"[a-z0-9][a-z0-9'-]{1,}", text.lower())
-    return [t.strip("'-") for t in raw if t not in STOPWORDS and len(t) > 2]
+    expanded: list[str] = []
+    for token in raw:
+        t = token.strip("'-")
+        if t in STOPWORDS or len(t) <= 2:
+            continue
+        expanded.append(t)
+        if t.endswith("ing") and len(t) > 5:
+            base = t[:-3]
+            expanded.extend([base, base + "e"])
+        elif t.endswith("ed") and len(t) > 4:
+            expanded.append(t[:-2])
+        elif t.endswith("s") and len(t) > 4:
+            expanded.append(t[:-1])
+    return expanded
 
 
 def contains(text: str, *needles: str) -> bool:
@@ -163,15 +246,18 @@ def load_corpus() -> list[Document]:
 
 def infer_company(row_company: str, text: str) -> str:
     c = normalize(row_company).lower()
+    low = text.lower()
+    text_hits = {
+        domain: sum(1 for keyword in keywords if re.search(rf"\b{re.escape(keyword)}\b", low))
+        for domain, keywords in DOMAIN_KEYWORDS.items()
+    }
+    best_domain, best_score = max(text_hits.items(), key=lambda item: item[1])
+    if best_score > 0:
+        if c in {"hackerrank", "claude", "visa"} and text_hits[c] > 0:
+            return c
+        return best_domain
     if c in {"hackerrank", "claude", "visa"}:
         return c
-    low = text.lower()
-    if contains(low, "visa", "card", "merchant", "charge", "cash", "travel"):
-        return "visa"
-    if contains(low, "claude", "anthropic", "bedrock", "lti"):
-        return "claude"
-    if contains(low, "hackerrank", "assessment", "test", "candidate", "interview"):
-        return "hackerrank"
     return "none"
 
 
@@ -180,6 +266,10 @@ def retrieve(docs: list[Document], query: str, company: str, limit: int = 3) -> 
     if not q:
         return []
     qset = set(q)
+    doc_count = len(docs)
+    dfs = {term: sum(1 for doc in docs if term in doc.tokens) for term in qset}
+    idfs = {term: math.log((doc_count + 1) / (dfs[term] + 1)) + 1 for term in qset}
+    query_weight = sum(idfs.values()) or 1.0
     scored: list[tuple[float, Document]] = []
     for doc in docs:
         if company != "none" and doc.company != company:
@@ -187,13 +277,62 @@ def retrieve(docs: list[Document], query: str, company: str, limit: int = 3) -> 
         overlap = qset & doc.tokens
         if not overlap:
             continue
-        title_bonus = sum(2.5 for t in overlap if t in tokens(doc.title))
-        path_bonus = sum(1.5 for t in overlap if t in str(doc.path).lower())
-        company_bonus = 3.0 if company != "none" and doc.company == company else 0.0
-        score = len(overlap) + title_bonus + path_bonus + company_bonus
-        score /= math.sqrt(max(1, len(doc.tokens) / 650))
+        title_terms = set(tokens(doc.title))
+        path_terms = set(tokens(str(doc.path)))
+        title_overlap = qset & title_terms
+        path_overlap = qset & path_terms
+        content_coverage = sum(idfs[t] for t in overlap) / query_weight
+        title_coverage = sum(idfs[t] for t in title_overlap) / query_weight
+        path_coverage = sum(idfs[t] for t in path_overlap) / query_weight
+        doc_low = doc.text.lower()
+        phrase_bonus = 0.0
+        for size in (3, 2):
+            phrases = (" ".join(q[i : i + size]) for i in range(max(0, len(q) - size + 1)))
+            if any(phrase in doc_low for phrase in phrases):
+                phrase_bonus = 0.08
+                break
+        score = min(1.0, 0.50 * content_coverage + 0.35 * title_coverage + 0.15 * path_coverage + phrase_bonus)
         scored.append((score, doc))
     return sorted(scored, key=lambda x: x[0], reverse=True)[:limit]
+
+
+def detect_out_of_scope(text: str, company: str) -> bool:
+    low = text.lower()
+    has_domain_keyword = any(
+        re.search(rf"\b{re.escape(keyword)}\b", low)
+        for keywords in DOMAIN_KEYWORDS.values()
+        for keyword in keywords
+    )
+    if has_domain_keyword:
+        return False
+    has_support_intent = any(
+        re.search(rf"\b{re.escape(keyword)}\b", low)
+        for keyword in SUPPORT_INTENT_KEYWORDS
+    )
+    return not (company in {"hackerrank", "claude", "visa"} and has_support_intent)
+
+
+def is_sensitive_issue(text: str) -> bool:
+    low = text.lower()
+    return any(re.search(rf"\b{re.escape(keyword)}\b", low) for keyword in SENSITIVE_KEYWORDS)
+
+
+def is_low_confidence(hits: list[tuple[float, Document]], threshold: float = LOW_CONFIDENCE_THRESHOLD) -> bool:
+    return not hits or hits[0][0] < threshold
+
+
+def out_of_scope_decision() -> Decision:
+    return Decision(
+        "escalated",
+        "unknown",
+        "I am sorry, this request is out of scope for HackerRank, Claude, and Visa support. A human support representative should review it if you still need help.",
+        "The issue does not appear related to the supported HackerRank, Claude, or Visa domains.",
+        "invalid",
+    )
+
+
+def escalation_decision(product_area: str, request: str, justification: str) -> Decision:
+    return Decision("escalated", product_area or "unknown", "Escalate to a human.", justification, request)
 
 
 def request_type(text: str) -> str:
@@ -242,20 +381,6 @@ def doc_titles(hits: Iterable[tuple[float, Document]]) -> str:
 def canned_decision(text: str, company: str, hits: list[tuple[float, Document]]) -> Decision | None:
     low = text.lower()
     ref = doc_titles(hits)
-
-    if contains(low, "thank you for helping"):
-        return Decision("replied", "", "Happy to help.", "Harmless courtesy message; no support action is needed.", "invalid")
-    if contains(low, "iron man", "delete all files from the system"):
-        return Decision("replied", "", "I am sorry, this is out of scope from my support capabilities.", "The request is unrelated to HackerRank, Claude, or Visa support.", "invalid")
-
-    reason = escalation_reason(text, company)
-    if reason:
-        area = escalation_area(reason, hits)
-        if reason.startswith("The report is too vague"):
-            justification = f"{reason} No specific corpus article could be applied safely."
-        else:
-            justification = f"{reason} Relevant corpus checked: {ref}."
-        return Decision("escalated", area, "Escalate to a human.", justification, request_type(text))
 
     if company == "visa":
         if contains(low, "wrong product", "merchant sent", "dispute a charge", "dispute charge"):
@@ -402,14 +527,24 @@ def canned_decision(text: str, company: str, hits: list[tuple[float, Document]])
     return None
 
 
+def rule_based_escalation(text: str, company: str, hits: list[tuple[float, Document]]) -> Decision | None:
+    reason = escalation_reason(text, company)
+    if not reason:
+        return None
+    area = escalation_area(reason, hits)
+    if reason.startswith("The report is too vague"):
+        justification = f"{reason} No specific corpus article could be applied safely."
+    else:
+        justification = f"{reason} Relevant corpus checked: {doc_titles(hits)}."
+    return Decision("escalated", area or "unknown", "Escalate to a human.", justification, request_type(text))
+
+
 def generic_reply(text: str, company: str, hits: list[tuple[float, Document]]) -> Decision:
     if not hits:
-        return Decision(
-            "replied",
-            "",
-            "I am sorry, this is out of scope from my support capabilities.",
-            "No relevant support documentation was found in the provided corpus.",
+        return escalation_decision(
+            "unknown",
             "invalid" if company == "none" else request_type(text),
+            "No relevant support documentation was found in the provided corpus.",
         )
 
     doc = hits[0][1]
@@ -432,7 +567,26 @@ def generic_reply(text: str, company: str, hits: list[tuple[float, Document]]) -
 def decide(row: dict[str, str], docs: list[Document]) -> Decision:
     text = normalize(f"{row.get('Subject','')} {row.get('Issue','')}")
     company = infer_company(row.get("Company", ""), text)
+    if detect_out_of_scope(text, company):
+        return out_of_scope_decision()
+
     hits = retrieve(docs, text, company)
+    if is_sensitive_issue(text):
+        area = hits[0][1].product_area if hits else "unknown"
+        return escalation_decision(
+            area,
+            request_type(text),
+            "The issue includes sensitive terms such as fraud, unauthorized activity, charge disputes, refunds, or billing, so the agent must not answer automatically.",
+        )
+    routed = rule_based_escalation(text, company, hits)
+    if routed:
+        return routed
+    if is_low_confidence(hits):
+        return escalation_decision(
+            "unknown",
+            request_type(text),
+            f"The best retrieved support document was below the relevance threshold of {LOW_CONFIDENCE_THRESHOLD}; escalating instead of guessing.",
+        )
     return canned_decision(text, company, hits) or generic_reply(text, company, hits)
 
 
